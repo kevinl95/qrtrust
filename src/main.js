@@ -1,6 +1,7 @@
 import './style.css';
 import { startScanner, stopScanner } from './scanner';
 import { checkUrlWithPhishTank } from './phishtank';
+import { assessUrl } from './heuristics';
 
 const video = document.querySelector('video');
 const resultContainer = document.querySelector('#result');
@@ -80,17 +81,22 @@ async function handleQRCodeDetected(scannedUrl) {
   
   showLoadingResult();
   
+  // Offline structural pre-check. Runs locally, never throws, and never
+  // overrides the PhishTank verdict - it only adds a second, independent
+  // signal, which still works when PhishTank is unreachable or rate-limited.
+  const heuristic = assessUrl(scannedUrl);
+
   try {
     const isPhishing = await checkUrlWithPhishTank(scannedUrl);
     
     if (isPhishing) {
       showPhishingResult(scannedUrl);
     } else {
-      showSafeResult(scannedUrl);
+      showSafeResult(scannedUrl, heuristic);
     }
   } catch (error) {
     console.error('Error checking URL:', error);
-    showUnknownResult(scannedUrl, error.message);
+    showUnknownResult(scannedUrl, error.message, heuristic);
   }
 }
 
@@ -102,14 +108,24 @@ function showLoadingResult() {
   resultUrl.textContent = '';
 }
 
-function showSafeResult(url) {
-  resultContainer.className = 'result-container safe';
-  resultIcon.textContent = '✅';
-  resultText.textContent = 'URL appears safe';
+function showSafeResult(url, heuristic) {
+  // PhishTank has no report for this URL. If the offline pre-check still sees
+  // something unusual, say so rather than showing an unqualified "safe" - a
+  // freshly registered phishing domain is exactly the case PhishTank cannot
+  // know about yet.
+  const flagged = Boolean(heuristic && heuristic.suspicious);
+
+  resultContainer.className = 'result-container ' + (flagged ? 'unknown' : 'safe');
+  resultIcon.textContent = flagged ? '⚠️' : '✅';
+  resultText.textContent = flagged
+    ? 'No known phishing report, but this URL looks unusual'
+    : 'URL appears safe';
   resultUrl.textContent = url;
-  
+
+  if (flagged) addHeuristicNotice(heuristic);
+
   // Add action buttons for safe URLs
-  addActionButtons(url, 'safe');
+  addActionButtons(url, flagged ? 'unknown' : 'safe');
 }
 
 function showPhishingResult(url) {
@@ -123,7 +139,7 @@ function showPhishingResult(url) {
   addActionButtons(url, 'phishing');
 }
 
-function showUnknownResult(url, errorMessage) {
+function showUnknownResult(url, errorMessage, heuristic) {
   resultContainer.className = 'result-container unknown';
   resultIcon.textContent = '❓';
   resultText.textContent = 'Unable to verify URL safety';
@@ -131,8 +147,49 @@ function showUnknownResult(url, errorMessage) {
   
   // Add info message about the verification failure
   addInfoMessage(errorMessage);
+  // The offline pre-check still has something to say even when the lookup
+  // failed, which is the case it is most useful in.
+  if (heuristic && heuristic.suspicious) addHeuristicNotice(heuristic);
   // Add action buttons for unknown URLs
   addActionButtons(url, 'unknown');
+}
+
+// Human-readable text for each reason the pre-check can report.
+const HEURISTIC_REASON_TEXT = {
+  known_url_shortener: 'uses a URL shortener, which hides the real destination',
+  unlisted_shortener_shape: 'looks like a shortened link',
+  ip_literal_host: 'points at a raw IP address instead of a domain name',
+  punycode_homograph_host: 'uses an internationalised domain that can imitate another',
+  latin_homoglyph_host: 'uses characters that imitate a more familiar domain',
+  plaintext_http: 'is not sent over HTTPS',
+  unparseable_or_invalid_host: 'has a host your browser would reject as malformed',
+};
+
+function describeHeuristicReason(reason) {
+  if (reason.startsWith('redirect_chain_style')) {
+    return 'looks like a redirect chain hiding another address';
+  }
+  return HEURISTIC_REASON_TEXT[reason] || reason;
+}
+
+function addHeuristicNotice(heuristic) {
+  const existing = resultContainer.querySelector('.heuristic-message');
+  if (existing) existing.remove();
+
+  const div = document.createElement('div');
+  div.className = 'info-message heuristic-message';
+  const items = heuristic.reasons.map(
+    (r) => `<li>This link ${describeHeuristicReason(r)}.</li>`).join('');
+  div.innerHTML = `
+    <div class="info-content">
+      <strong>⚠️ Offline checks noticed something:</strong>
+      <ul>${items}</ul>
+      These are warning signs, not proof. This check works without a database,
+      so it can notice brand-new links that have not been reported yet - but it
+      cannot confirm a link is safe.
+    </div>
+  `;
+  resultContainer.appendChild(div);
 }
 
 function addInfoMessage(errorMessage) {
